@@ -21,7 +21,7 @@ pub fn main() fails { consul.Error } {
 ```
 
 `http`'s own default refuses plain `http` and private addresses, which is where most Consul agents live, hence `local`.
-For an `https` address, provide a real `tls.Tls` layer instead of `tls.Disabled`.
+For `https`, see [below](#https).
 
 ## Install
 
@@ -45,6 +45,39 @@ and `tls` the same way. Needs Blood 0.0.30.
 
 Not covered: ACL management, Connect, prepared queries, transactions, events and snapshots.
 
+## HTTPS
+
+Consul can serve `https` itself, or [MitralS](https://github.com/anartz/MitralS), a proxy written in Blood, can do it in
+front of a Consul that stays as it is:
+
+```sh
+./MitralS --home --name localhost,consul.home --to 127.0.0.1:8500 --port 8501 --dir keys
+```
+
+In the program, `tls.Unaudited` takes the place of `tls.Disabled`, and `allow_http` can go. For a public certificate that
+is all. An authority of your own, such as the `keys/authority.pem` that MitralS makes, has to be named:
+
+```blood
+layer OnlyMine(pem: std.bytes.Bytes): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { .Pem { bytes: pem.clone() } }
+}
+
+pub fn main() fails { consul.Error, std.sys.IoError } {
+    let local = http.ClientFetchConfig { allow_private_ips: true }
+    provide { std.sys.Host } {
+        let pem = std.bytes.Bytes.from_vec(std.sys.Fs.read("authority.pem")?)
+        provide { OnlyMine(pem), http.DnsLookup, tls.Unaudited, http.ClientFetch(local) } {
+            announce(consul.Consul.new("https://localhost:8501")?)?
+        }
+    }
+}
+```
+
+Two things to know. Blood's authors call their TLS unaudited and not for production, and MitralS uses the same one. And
+whoever reaches MitralS reaches Consul: turn on Consul's access control before you open the port to other machines.
+
+Measured on one machine, through MitralS: the program grows by 612,992 bytes, and the median `get` takes 0.94 to 0.97 ms.
+
 ## Safety
 
 - **Names cannot climb.** Consul tidies paths after decoding them: asked to write `a/../b`, version 2.1 writes `b`. So keys,
@@ -60,10 +93,11 @@ Not covered: ACL management, Connect, prepared queries, transactions, events and
 
 ```sh
 blood build live.main -o ./live
-./live http://127.0.0.1:8500 [TOKEN]
+./live http://127.0.0.1:8500 [TOKEN] [--roots=authority.pem]
 ```
 
-Passes on Consul 1.21.4, and on 2.1.1 with access control on, both over plain `http`. Not tested over `https` yet.
+Passes on Consul 1.21.4, and on 2.1.1 with access control on: over plain `http`, and over `https` through MitralS. On
+1.21.4 also over Consul's own `https`. A server whose authority isn't in the list is refused.
 
 ## License
 

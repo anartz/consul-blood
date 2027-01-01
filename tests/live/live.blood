@@ -1,6 +1,11 @@
 /// Exercises the client against a real Consul, in a folder and service of its own that it removes at the end.
-/// Usage: `live http://127.0.0.1:8500 [TOKEN]`. Exits 1 at the first surprise.
+/// Usage: `live http://127.0.0.1:8500 [TOKEN] [--roots=FILE]`. Exits 1 at the first surprise.
+/// With `--roots` it trusts only the authorities in that PEM file, such as the `authority.pem` of `MitralS --home`.
 namespace live
+
+layer Only(pem: std.bytes.Bytes): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { .Pem { bytes: pem.clone() } }
+}
 
 pub struct Surprise { at: str }
 
@@ -120,15 +125,23 @@ fn run(args: Vec<str>) needs { http.Client, std.sys.Stdio, std.sys.Clock } fails
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         try {
-            run(std.os.args())?
+            let args = std.os.args()
+            let last = if args.len() > 1 { args[args.len() - 1].clone() } else { "" }
+            let roots = if last.starts_with("--roots=") { last.replace("--roots=", "") } else { "" }
+            if !roots.is_empty() { args.truncate(args.len() - 1) }
+            if roots.is_empty() { run(args)? } else {
+                let pem = std.bytes.Bytes.from_vec(std.sys.Fs.read(roots)?)
+                provide { Only(pem), tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { run(args)? }
+            }
             0
         } catch {
             Surprise { at } => {
                 std.sys.Stdio.eprintln("FAILED: $at")
                 1
             }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("FAILED: cannot read the roots"); 1 }
             consul.Error.BadInput { what } => { std.sys.Stdio.eprintln("FAILED: bad $what"); 1 }
             consul.Error.Unreachable { reason } => { std.sys.Stdio.eprintln("FAILED: $reason"); 1 }
             consul.Error.Denied { message } => { std.sys.Stdio.eprintln("FAILED: denied: $message"); 1 }
