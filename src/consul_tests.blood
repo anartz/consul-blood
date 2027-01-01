@@ -1,0 +1,195 @@
+namespace consul
+
+const SECRET: str = "s3cret-token-value"
+const SESSION: str = "0123abcd-0123-0123-0123-0123456789ab"
+
+/// Answers every request with `status` and `body`, and Consul's index header.
+fn answer(status: u16, body: [u8], index: str) needs { http.ClientStubCtrl } {
+    let h = http.ClientHeaders.new()
+    h.set("X-Consul-Index", index) catch { _ => {} }
+    http.ClientStubCtrl.clear_requests()
+    http.ClientStubCtrl.set_default_reply(.Some(.Ok { status, headers: move h, body: body.to_vec() }))
+}
+
+fn last_url() -> str needs { http.ClientStubCtrl } {
+    let all = http.ClientStubCtrl.requests()
+    if all.is_empty() { "" } else { all[all.len() - 1].url.clone() }
+}
+
+fn here() -> Consul fails { Error } { Consul.new("http://127.0.0.1:8500")? }
+
+fn refused<T>(r: Result<T, Error>) -> bool { r is .Err(.BadInput { .. }) }
+
+test "addresses" {
+    for good in ["http://127.0.0.1:8500", "https://consul.example.com", "http://[::1]:8500", "http://consul.example.com:8500/"] {
+        assert (try Consul.new(good)).is_ok()
+    }
+    for bad in ["", "consul:8500", "ftp://x", "http://u:p@h:1", "http://h/path", "http://h/?a=b", "http://h#x", "http://h\n"] {
+        assert refused(try Consul.new(bad))
+    }
+}
+
+test "a token never leaves the machine in the clear by accident" {
+    for safe in ["http://127.0.0.1:8500", "http://127.8.9.1:8500", "http://localhost:8500", "http://[::1]:8500", "https://consul.example.com"] {
+        assert (try Consul.new(safe)?.with_token(SECRET)).is_ok()
+    }
+    for open in ["http://10.0.0.1:8500", "http://127.0.0.1.example.com", "http://127.example.com", "http://localhost.example.com", "http://128.0.0.1"] {
+        assert (try Consul.new(open)?.with_token(SECRET)) is .Err(.InsecureToken)
+        assert (try Consul.new(open)?.with_plain_token(SECRET)).is_ok()
+    }
+    for bad in ["", "a b", "a\r\nX-Evil: 1", "ñ"] { assert refused(try here()?.with_token(bad)) }
+}
+
+test "the token goes in a header, and never in the address or an error" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let c = here()?.with_token(SECRET)?.with_datacenter("dc&2")?
+        answer(200, "[]", "7")
+        assert c.list("app/")?.is_empty()
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].url == "http://127.0.0.1:8500/v1/kv/app/?recurse&dc=dc%262"
+        assert sent[0].headers.get("X-Consul-Token") == .Some(SECRET.clone())
+        for status in [301u16, 400, 403, 404, 429, 500, 503] {
+            answer(status, "no\x1b[2J\nway", "7")
+            let .Err(e) = try c.healthy("web") else { assert false; return }
+            let shown = "$e"
+            assert !shown.contains(SECRET) && !shown.contains("127.0.0.1")
+            if status == 403 { assert e == .Denied { message: "no [2J way" } } else { assert e == .Status { status, message: "no [2J way" } }
+        }
+        for kind in [http.RequestError.Connect { detail: SECRET }, .Transport { detail: SECRET }, .Insecure, .InvalidUrl { detail: SECRET }] {
+            http.ClientStubCtrl.set_default_reply(.Some(.Err { kind: kind.clone() }))
+            let .Err(e) = try c.get("a") else { assert false; return }
+            assert !"$e".contains(SECRET)
+        }
+    }
+}
+
+test "what each call asks for" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let c = here()?
+        answer(200, "true", "7")
+        assert c.put_if("a/ñ?", "x", 0)?
+        assert last_url() == "http://127.0.0.1:8500/v1/kv/a/%C3%B1%3F?cas=0"
+        assert c.acquire("k", "x", SESSION)?
+        assert last_url().ends_with("/v1/kv/k?acquire=${SESSION}")
+        assert c.delete_if("k", 9)?
+        assert last_url().ends_with("/v1/kv/k?cas=9")
+        c.delete_all("k/")?
+        assert last_url().ends_with("/v1/kv/k/?recurse")
+        c.report("web 1", .Warning, "a&b=c")?
+        assert last_url().ends_with("/v1/agent/check/warn/service:web%201?note=a%26b%3Dc")
+        answer(200, "false", "7")
+        assert (try c.put("k", "x")) is .Err(.BadReply)
+    }
+}
+
+test "input that could do more than it says is refused before anything is sent" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let c = here()?
+        answer(200, "true", "7")
+        assert refused(try c.delete_all(""))
+        assert refused(try c.delete_if("k", 0))
+        assert refused(try c.renew_session("x/../../kv/a"))
+        for s in ["", "-", "abc", "${SESSION}a"] { assert refused(try c.renew_session(s)) }
+        assert refused(try c.acquire("k", "x", "${SESSION}&recurse"))
+        assert refused(try c.healthy("../kv/a"))
+        assert refused(try c.register(name: ""))
+        assert refused(try c.register(name: "a", id: ".."))
+        assert refused(try c.register(name: "a", check: .Some(.Ttl(0))))
+        assert refused(try c.create_session(ttl_seconds: 9))
+        assert refused(try c.create_session(ttl_seconds: 86401))
+        assert refused(try c.create_session(lock_delay_seconds: 61))
+        assert refused(try c.watch("k", 1, 0))
+        assert refused(try c.watch("k", 1, 601))
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "the index never goes back to zero on its own, and starts over if Consul does" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let c = here()?
+        for x in [("7", 3u64, 7u64), ("7", 7, 7), ("7", 9, 0), ("0", 0, 1)] {
+            answer(404, "", x.0)
+            assert c.watch("k", x.1, 5)?.index == x.2
+        }
+        for bad in ["", "-1", "x", "99999999999999999999999"] {
+            answer(404, "", bad)
+            assert (try c.watch("k", 1, 5)) is .Err(.BadReply)
+        }
+        answer(404, "", "7")
+        c.watch("k", 3, 600)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url.ends_with("/v1/kv/k?index=3&wait=600s")
+        // 600 s, a sixteenth more, and 10 to spare.
+        assert sent[0].timeout.headers_ms == 647_000 && sent[0].timeout.total_ms == 677_000
+    }
+}
+
+test "odd but valid answers" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let c = here()?
+        answer(200, r#"[{"Key":"k","Value":null,"Flags":18446744073709551615,"ModifyIndex":5,"Extra":{"a":[1]}}]"#, "7")
+        assert c.get("k")? == .Some(Entry { key: "k", value: [], flags: std.u64.MAX, version: 5, session: .None })
+        answer(200, r#"[{"Node":{"Node":"n","Address":"10.0.0.1"},"Service":{"ID":"w","Address":"","Port":80,"Tags":null,"Meta":null},"Checks":[]}]"#, "7")
+        let all = c.healthy("w")?
+        assert all.len() == 1 && all[0].address == "10.0.0.1" && all[0].tags.is_empty() && all[0].meta.len() == 0
+        answer(200, "\"\"", "7")
+        assert c.leader()?.is_none()
+    }
+}
+
+test "broken answers fail, and never crash" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let c = here()?
+        for bad in ["", "{}", "[", "[{}]", "null", r#"[{"Key":"k","Value":"*","Flags":0,"ModifyIndex":5}]"#, r#"[{"Key":"k","Value":"dg==","Flags":-1,"ModifyIndex":5}]"#, "[1,"] {
+            answer(200, bad, "7")
+            assert (try c.get("k")) is .Err(.BadReply)
+            assert (try c.healthy("k")) is .Err(.BadReply)
+            assert (try c.create_session(.{})) is .Err(.BadReply)
+        }
+    }
+}
+
+// Cuts and changes a real answer at random. Any result is fine as long as there is one.
+test "damaged answers never crash" (_seed: u64, mut t: std.Tape) {
+    let real = r#"[{"LockIndex":0,"Key":"a/b","Flags":0,"Value":"dg==","CreateIndex":17,"ModifyIndex":17,"Node":{"Node":"n","Address":"1.2.3.4"},"Service":{"ID":"w","Address":"","Port":80,"Tags":["a"],"Meta":{"k":"v"}}}]"#
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let c = here()?
+        for _ in 0..8 {
+            let b = std.bytes.of_str(real)
+            for _ in 0..t.pick(4) { b[t.pick(b.len())] = t.pick(256).to_u8() }
+            if t.bool() { b.truncate(t.pick(b.len())) }
+            answer([200u16, 404, 403, 500][t.pick(4)], b, "7")
+            let _ = (try c.get("a/b")).is_ok()
+            let _ = (try c.healthy("w")).is_ok()
+            let _ = (try c.watch("a/b", 1, 5)).is_ok()
+        }
+    }
+}
+
+// Whatever the name, either nothing is sent, or the path stays in its folder and decodes to exactly that name.
+test "a name cannot climb out of its path" (_seed: u64, mut t: std.Tape) {
+    for _ in 0..16 {
+        let name = ""
+        for _ in 0..t.pick(12) {
+            let c: u32 = match t.pick(4) {
+                0 => [0x2eu32, 0x2e, 0x2f, 0x25, 0x3f, 0x26, 0x23, 0x0a, 0x00, 0x5c][t.pick(10)]
+                1 => t.pick(0x3000).to_u32()
+                _ => [0x2eu32, 0x2f, 0x61, 0x32, 0x65][t.pick(5)]
+            }
+            std.text.push_char(mut name, std.text.Char(c))
+        }
+        let parts = name.split("/")
+        let climbs = parts.contains(".") || parts.contains("..") || name.starts_with("/") || name.contains("//")
+        let control = false
+        for i in 0..name.len() { if name.byte(i) < 0x20 || name.byte(i) == 0x7f { control = true } }
+        match try path_with("/v1/kv/", name, "key") {
+            .Err(_) => { assert climbs || control }
+            .Ok(path) => {
+                assert !climbs && !control
+                assert !path.contains("?") && !path.contains("#") && !path.contains("&") && !path.contains("\\")
+                assert std.enc.percent_decode_bytes(path[7..])? == std.bytes.of_str(name)
+            }
+        }
+    }
+}

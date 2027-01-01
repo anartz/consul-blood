@@ -1,0 +1,162 @@
+namespace consul
+
+/// How Consul finds out whether a service is well.
+pub enum Check {
+    /// The service reports with `pass` at least this often.
+    Ttl { seconds: u64 }
+    /// The agent fetches `url` every so often and expects a 2xx answer.
+    Http { url: str, every_seconds: u64 }
+    /// The agent opens a connection to `address`, a `host:port`.
+    Tcp { address: str, every_seconds: u64 }
+}
+
+/// A service to announce.
+pub struct Service {
+    pub name: str
+    /// Tells instances on one agent apart. The name if empty.
+    pub id: str = ""
+    /// The agent's own address if empty.
+    pub address: str = ""
+    pub port: u16 = 0
+    pub tags: Vec<str> = []
+    pub meta: Map<str, str> = Map.new()
+    pub check: Option<Check> = .None
+    /// Forgets the service once it has been critical for this many minutes; 0 keeps it. Consul rounds up to 1.
+    pub forget_after_minutes: u64 = 0
+}
+
+@derive(std.Json)
+priv struct CheckWire {
+    @std.Json(rename: "TTL", omit_empty: true) ttl: str = ""
+    @std.Json(rename: "HTTP", omit_empty: true) http_url: str = ""
+    @std.Json(rename: "TCP", omit_empty: true) tcp: str = ""
+    @std.Json(rename: "Interval", omit_empty: true) interval: str = ""
+    @std.Json(rename: "Timeout", omit_empty: true) timeout: str = ""
+    @std.Json(rename: "DeregisterCriticalServiceAfter", omit_empty: true) forget: str = ""
+}
+
+@derive(std.Json)
+priv struct ServiceWire {
+    @std.Json(rename: "ID") id: str
+    @std.Json(rename: "Name") name: str
+    @std.Json(rename: "Address", omit_empty: true) address: str
+    @std.Json(rename: "Port") port: u16
+    @std.Json(rename: "Tags") tags: Vec<str>
+    @std.Json(rename: "Meta") meta: Map<str, str>
+    @std.Json(rename: "Check", omit_empty: true) check: Option<CheckWire>
+}
+
+/// Announces `service` on this agent, replacing one with the same id. It counts as critical until its first check.
+pub fn Consul.register(c: Consul, service: Service) needs { http.Client } fails { Error } {
+    let id = if service.id.is_empty() { service.name.clone() } else { service.id.clone() }
+    // Both end up in paths later, so refuse now what could not be looked up or removed.
+    path_to("", service.name, "name")?
+    path_to("", id, "id")?
+    let check: Option<CheckWire> = match service.check {
+        .None => .None
+        .Some(k) => .Some(check_wire(k, service.forget_after_minutes)?)
+    }
+    let body = std.json.encode(ServiceWire {
+        id: move id
+        name: service.name.clone()
+        address: service.address.clone()
+        port: service.port
+        tags: service.tags.clone()
+        meta: service.meta.clone()
+        check: move check
+    })
+    let _ = call(c, .Put, "/v1/agent/service/register", "", .Json(move body))?
+}
+
+priv fn check_wire(k: Check, forget: u64) -> CheckWire fails { Error } {
+    let every = match k { .Ttl(s) => s, .Http { every_seconds, .. } => every_seconds, .Tcp { every_seconds, .. } => every_seconds }
+    if every == 0 { fail Error.BadInput { what: "check" } }
+    let w = match k {
+        .Ttl(_) => CheckWire { ttl: "${every}s" }
+        .Http { url, .. } => CheckWire { http_url: url.clone(), interval: "${every}s", timeout: "10s" }
+        .Tcp { address, .. } => CheckWire { tcp: address.clone(), interval: "${every}s", timeout: "10s" }
+    }
+    if forget > 0 { w.forget = "${forget}m" }
+    w
+}
+
+/// Removes the service with this id from the agent. One that is not there is fine.
+pub fn Consul.deregister(c: Consul, id: str) needs { http.Client } fails { Error } {
+    let _ = send(c, .Put, path_to("/v1/agent/service/deregister/", id, "id")?, "", .Empty, 0)?
+}
+
+@derive(Copy, Eq, Show)
+pub enum Health { Passing, Warning, Critical }
+
+/// Reports the health of a service registered with `Check.Ttl`. Consul shows `note` to people.
+pub fn Consul.report(c: Consul, id: str, health: Health, note: str) needs { http.Client } fails { Error } {
+    let verb = match health { .Passing => "pass", .Warning => "warn", .Critical => "fail" }
+    let query = ""
+    if !note.is_empty() {
+        query.push("&note=")
+        std.enc.push_percent(mut query, note, .Component)
+    }
+    let _ = call(c, .Put, path_to("/v1/agent/check/${verb}/service:", id, "id")?, query, .Empty)?
+}
+
+/// One running copy of a service.
+pub struct Instance {
+    pub id: str
+    pub node: str
+    /// The service's own address, or its node's if it gave none.
+    pub address: str
+    pub port: u16
+    pub tags: Vec<str>
+    pub meta: Map<str, str>
+}
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+priv struct NodeWire { node: str, address: str }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+priv struct InstanceWire {
+    @std.Json(rename: "ID") id: str
+    address: str
+    port: u16
+    tags: Option<Vec<str>>
+    meta: Option<Map<str, str>>
+}
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+priv struct HealthWire { node: NodeWire, service: InstanceWire }
+
+priv fn instances(r: http.ClientResponse) -> Vec<Instance> fails { Error } {
+    let out: Vec<Instance> = []
+    for w in move json<Vec<HealthWire>>(r)? {
+        let HealthWire { node, service } = move w
+        let NodeWire { node: node_name, address: node_address } = move node
+        let InstanceWire { id, address, port, tags, meta } = move service
+        out.push(Instance {
+            id: move id
+            node: move node_name
+            address: if address.is_empty() { node_address } else { address }
+            port
+            tags: tags ?? []
+            meta: meta ?? Map.new()
+        })
+    }
+    out
+}
+
+/// The copies of `service` that pass all their checks, in Consul's order. Shuffle them to spread the load.
+pub fn Consul.healthy(c: Consul, service: str) -> Vec<Instance> needs { http.Client } fails { Error } {
+    instances(call(c, .Get, path_to("/v1/health/service/", service, "service")?, "&passing=1", .Empty)?)?
+}
+
+/// `healthy`, but waits for a change like `watch`.
+pub fn Consul.watch_healthy(c: Consul, service: str, seen: u64, wait_seconds: u64) -> Change<Vec<Instance>> needs { http.Client } fails { Error } {
+    let query = "&passing=1${wait_query(seen, wait_seconds)?}"
+    let r = send(c, .Get, path_to("/v1/health/service/", service, "service")?, query, .Empty, wait_seconds)?
+    if r.status != 200 { fail refusal(r) }
+    Change { index: next_index(r, seen)?, value: instances(r)? }
+}
+
+/// The name of every service in the datacenter, each with the tags its copies use.
+pub fn Consul.services(c: Consul) -> Map<str, Vec<str>> needs { http.Client } fails { Error } {
+    json<Map<str, Vec<str>>>(call(c, .Get, "/v1/catalog/services", "", .Empty)?)?
+}

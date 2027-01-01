@@ -1,0 +1,167 @@
+namespace consul
+
+/// A key and its value.
+@derive(Eq)
+pub struct Entry {
+    pub key: str
+    pub value: Vec<u8>
+    /// A number of your own, kept next to the value.
+    pub flags: u64
+    /// Goes up with every write. Pass it to `put_if` to write only if nobody else has since.
+    pub version: u64
+    /// The session that holds the lock on this key.
+    pub session: Option<str>
+}
+
+/// The value as text.
+pub fn Entry.text(e: Entry) -> str fails { std.Malformed } { std.text.from_utf8_slice(e.value)? }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+priv struct EntryWire {
+    key: str
+    value: Option<str>
+    flags: u64
+    modify_index: u64
+    session: Option<str>
+}
+
+priv fn entries(r: http.ClientResponse) -> Vec<Entry> fails { Error } {
+    if r.status == 404 { return [] }
+    let out: Vec<Entry> = []
+    for w in move json<Vec<EntryWire>>(r)? {
+        let EntryWire { key, value, flags, modify_index, session } = move w
+        let bytes: Vec<u8> = match value {
+            .Some(v) => std.enc.base64_decode_vec(v, .Standard) catch { _ => fail Error.BadReply }
+            .None => []
+        }
+        out.push(Entry { key: move key, value: move bytes, flags, version: modify_index, session: move session })
+    }
+    out
+}
+
+priv fn first(move found: Vec<Entry>) -> Option<Entry> {
+    for e in move found { return .Some(e) }
+    .None
+}
+
+/// The entry for `key`, or `.None` if it does not exist.
+pub fn Consul.get(c: Consul, key: str) -> Option<Entry> needs { http.Client } fails { Error } {
+    first(entries(send(c, .Get, path_to("/v1/kv/", key, "key")?, "", .Empty, 0)?)?)
+}
+
+/// Waits up to `wait_seconds` for `key` to change after `seen`, then returns what it holds. Start with `seen: 0`, which
+/// answers at once, and pass on the `index` you get. It can also return without a change, so compare.
+pub fn Consul.watch(c: Consul, key: str, seen: u64, wait_seconds: u64) -> Change<Option<Entry>> needs { http.Client } fails { Error } {
+    let r = send(c, .Get, path_to("/v1/kv/", key, "key")?, wait_query(seen, wait_seconds)?, .Empty, wait_seconds)?
+    Change { index: next_index(r, seen)?, value: first(entries(r)?) }
+}
+
+/// Every entry whose key starts with `prefix`; all of them for `""`.
+pub fn Consul.list(c: Consul, prefix: str) -> Vec<Entry> needs { http.Client } fails { Error } {
+    entries(send(c, .Get, path_with("/v1/kv/", prefix, "prefix")?, "&recurse", .Empty, 0)?)?
+}
+
+/// Every key that starts with `prefix`, without the values.
+pub fn Consul.keys(c: Consul, prefix: str) -> Vec<str> needs { http.Client } fails { Error } {
+    let r = send(c, .Get, path_with("/v1/kv/", prefix, "prefix")?, "&keys", .Empty, 0)?
+    if r.status == 404 { [] } else { json<Vec<str>>(r)? }
+}
+
+/// Writes `value`, replacing what was there. Consul takes up to 512 KiB.
+pub fn Consul.put(c: Consul, key: str, value: [u8]) needs { http.Client } fails { Error } {
+    if !write(c, key, value, "")? { fail Error.BadReply }
+}
+
+/// Writes only if the entry is still at `version`, or only if it does not exist for 0. Returns whether it wrote.
+pub fn Consul.put_if(c: Consul, key: str, value: [u8], version: u64) -> bool needs { http.Client } fails { Error } {
+    write(c, key, value, "&cas=${version}")?
+}
+
+/// Writes and takes the lock on `key` for `session`. Returns false if another session holds it.
+pub fn Consul.acquire(c: Consul, key: str, value: [u8], session: str) -> bool needs { http.Client } fails { Error } {
+    write(c, key, value, "&acquire=${session_id(session)?}")?
+}
+
+/// Writes and gives up the lock. Returns false if `session` does not hold it.
+pub fn Consul.release(c: Consul, key: str, value: [u8], session: str) -> bool needs { http.Client } fails { Error } {
+    write(c, key, value, "&release=${session_id(session)?}")?
+}
+
+priv fn write(c: Consul, key: str, value: [u8], query: str) -> bool needs { http.Client } fails { Error } {
+    json<bool>(call(c, .Put, path_to("/v1/kv/", key, "key")?, query, .Bytes(value.to_vec()))?)?
+}
+
+/// Deletes `key`. A key that does not exist is fine.
+pub fn Consul.delete(c: Consul, key: str) needs { http.Client } fails { Error } {
+    if !json<bool>(call(c, .Delete, path_to("/v1/kv/", key, "key")?, "", .Empty)?)? { fail Error.BadReply }
+}
+
+/// Deletes only if the entry is still at `version`. Returns whether it is gone.
+pub fn Consul.delete_if(c: Consul, key: str, version: u64) -> bool needs { http.Client } fails { Error } {
+    // Consul reads 0 here as no condition at all.
+    if version == 0 { fail Error.BadInput { what: "version" } }
+    json<bool>(call(c, .Delete, path_to("/v1/kv/", key, "key")?, "&cas=${version}", .Empty)?)?
+}
+
+/// Deletes every key that starts with `prefix`, so `app/` and not `app` for a folder. Refuses `""`, which would empty
+/// the whole store.
+pub fn Consul.delete_all(c: Consul, prefix: str) needs { http.Client } fails { Error } {
+    if !json<bool>(call(c, .Delete, path_to("/v1/kv/", prefix, "prefix")?, "&recurse", .Empty)?)? { fail Error.BadReply }
+}
+
+pub struct SessionOptions {
+    /// Shown by Consul's own tools.
+    pub name: str = ""
+    /// The session ends if it is not renewed for this long: from 10 to 86400. Consul may take up to twice that.
+    pub ttl_seconds: u64 = 15
+    /// How long a lock stays closed after its session ends without releasing it, up to 60.
+    pub lock_delay_seconds: u64 = 15
+    /// Deletes the keys the session had locked when it ends, instead of only releasing them.
+    pub delete_keys: bool = false
+}
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+priv struct SessionWire {
+    @std.Json(omit_empty: true) name: str
+    @std.Json(rename: "TTL") ttl: str
+    lock_delay: str
+    behavior: str
+}
+
+@derive(std.Json)
+priv struct IdWire { @std.Json(rename: "ID") id: str }
+
+/// Starts a session, which is what holds locks. Renew it well before `ttl_seconds` run out.
+pub fn Consul.create_session(c: Consul, options: SessionOptions) -> str needs { http.Client } fails { Error } {
+    if options.ttl_seconds < 10 || options.ttl_seconds > 86400 { fail Error.BadInput { what: "ttl_seconds" } }
+    if options.lock_delay_seconds > 60 { fail Error.BadInput { what: "lock_delay_seconds" } }
+    let body = std.json.encode(SessionWire {
+        name: options.name.clone()
+        ttl: "${options.ttl_seconds}s"
+        lock_delay: "${options.lock_delay_seconds}s"
+        behavior: if options.delete_keys { "delete" } else { "release" }
+    })
+    json<IdWire>(call(c, .Put, "/v1/session/create", "", .Json(move body))?)?.id.clone()
+}
+
+/// Keeps a session alive. Returns false if it has already ended, and its locks with it.
+pub fn Consul.renew_session(c: Consul, session: str) -> bool needs { http.Client } fails { Error } {
+    let r = send(c, .Put, "/v1/session/renew/${session_id(session)?}", "", .Empty, 0)?
+    r.status == 200
+}
+
+/// Ends a session and its locks. One that has already ended is fine.
+pub fn Consul.destroy_session(c: Consul, session: str) needs { http.Client } fails { Error } {
+    let _ = call(c, .Put, "/v1/session/destroy/${session_id(session)?}", "", .Empty)?
+}
+
+/// Session ids are UUIDs; anything else could smuggle in query parameters.
+priv fn session_id(s: str) -> view str fails { Error } {
+    let ok = s.len() == 36
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c == '-' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { ok = false }
+    }
+    if !ok { fail Error.BadInput { what: "session" } }
+    s
+}

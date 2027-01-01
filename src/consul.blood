@@ -1,0 +1,196 @@
+namespace consul
+
+/// Why a call failed. No variant holds the address, the query or the token, so errors are safe to log.
+@derive(Eq, Show)
+pub enum Error {
+    /// The argument named here cannot be sent safely; nothing was sent.
+    BadInput { what: str }
+    /// A token would have crossed the network unencrypted. Use `https`, or `with_plain_token` if the network is private.
+    InsecureToken
+    /// No answer: refused, timed out, or cut off.
+    Unreachable { reason: str }
+    /// The token is missing, unknown, or lacks the permission.
+    Denied { message: str }
+    /// Any other refusal, with the start of Consul's explanation.
+    Status { status: u16, message: str }
+    /// The answer was not what Consul sends.
+    BadReply
+    /// The answer went past the size limit.
+    TooLarge
+}
+
+/// Where Consul is and how to talk to it. Holds no connection, so it is cheap to keep.
+pub struct Consul {
+    priv base: str
+    priv local: bool
+    priv token: Option<std.Redacted<str>> = .None
+    priv datacenter: str = ""
+}
+
+/// For an address such as `http://127.0.0.1:8500`, with no path, query or password.
+pub fn Consul.new(address: str) -> Consul fails { Error } {
+    let u = http.parse_url(address) catch { _ => fail Error.BadInput { what: "address" } }
+    let secure = u.scheme == http.Scheme.Https
+    if (u.target != "/" && u.target != "") || address.contains("@") || address.contains("#") || address.contains("?") {
+        fail Error.BadInput { what: "address" }
+    }
+    Consul { base: http.origin(u), local: secure || is_loopback(u.host) }
+}
+
+/// Sends `token` with every request. Refused for a plain `http` address on another machine.
+pub fn Consul.with_token(move c: Consul, token: str) -> Consul fails { Error } {
+    if !c.local { fail Error.InsecureToken }
+    with_plain_token(move c, token)?
+}
+
+/// `with_token` without that check. Anyone on the path can read the token.
+pub fn Consul.with_plain_token(move c: Consul, token: str) -> Consul fails { Error } {
+    if token.is_empty() || !is_visible(token) { fail Error.BadInput { what: "token" } }
+    Consul { token: .Some(std.Redacted.new(token.clone())), ..c }
+}
+
+/// Asks this datacenter instead of the agent's own.
+pub fn Consul.with_datacenter(move c: Consul, name: str) -> Consul fails { Error } {
+    if name.is_empty() || !is_visible(name) { fail Error.BadInput { what: "datacenter" } }
+    Consul { datacenter: name.clone(), ..c }
+}
+
+/// The address of the cluster's leader, or `.None` while there is none. A quick way to see that Consul is up.
+pub fn Consul.leader(c: Consul) -> Option<str> needs { http.Client } fails { Error } {
+    let leader = json<str>(call(c, .Get, "/v1/status/leader", "", .Empty)?)?
+    if leader.is_empty() { .None } else { .Some(leader) }
+}
+
+/// How a blocking read went: what is there now, and the `index` to pass to the next one.
+pub struct Change<T> { pub index: u64, pub value: T }
+
+/// The longest wait Consul allows.
+pub const MAX_WAIT_SECONDS: u64 = 600
+
+priv fn wait_query(seen: u64, wait_seconds: u64) -> str fails { Error } {
+    if wait_seconds == 0 || wait_seconds > MAX_WAIT_SECONDS { fail Error.BadInput { what: "wait_seconds" } }
+    "&index=${seen}&wait=${wait_seconds}s"
+}
+
+/// The index for the next blocking read. Consul asks clients to start over if it ever goes back, and never to use 0,
+/// which would turn the wait into a busy loop.
+priv fn next_index(r: http.ClientResponse, seen: u64) -> u64 fails { Error } {
+    let text = r.header("X-Consul-Index") ?? ""
+    let index = std.num.parse_u64(text) catch { _ => fail Error.BadReply }
+    if index < seen { 0 } else { std.num.max(index, 1) }
+}
+
+/// Sends a request and returns any answer that is not a refusal. `query` starts with `&` or is empty.
+priv fn call(c: Consul, method: http.Method, path: str, query: str, move body: http.ClientBody) -> http.ClientResponse needs { http.Client } fails { Error } {
+    let r = send(c, method, path, query, move body, 0)?
+    if r.status == 404 { fail refusal(r) }
+    r
+}
+
+/// `call` that lets 404 through, and waits `wait_seconds` longer for the answer.
+priv fn send(c: Consul, method: http.Method, path: str, query: str, move body: http.ClientBody, wait_seconds: u64) -> http.ClientResponse needs { http.Client } fails { Error } {
+    let url = c.base.clone()
+    url.push(path)
+    let q = query.clone()
+    if !c.datacenter.is_empty() {
+        q.push("&dc=")
+        std.enc.push_percent(mut q, c.datacenter, .Component)
+    }
+    if !q.is_empty() {
+        url.push("?")
+        url.push(q[1..])
+    }
+    let req = http.ClientRequest { body: move body, ..http.ClientRequest.new(method, url) }
+    if c.token is .Some(t) {
+        req = (move req).with_header("X-Consul-Token", t.expose()) catch { _ => fail Error.BadInput { what: "token" } }
+    }
+    if wait_seconds > 0 {
+        // Consul adds up to a sixteenth of the wait, so that clients do not all come back at once.
+        let ms = (wait_seconds + wait_seconds / 16 + 10) * 1000
+        req = (move req).with_timeout(http.ClientTimeout { headers_ms: ms, total_ms: ms + 30_000, idle_ms: ms, ..http.ClientTimeout.default() })
+    }
+    let r = http.Client.execute(req) catch { e => fail from_http(e) }
+    if r.status == 200 || r.status == 404 { return r }
+    fail refusal(r)
+}
+
+priv fn refusal(r: http.ClientResponse) -> Error {
+    let message = excerpt(r.bytes())
+    if r.status == 401 || r.status == 403 { Error.Denied { message } } else { Error.Status { status: r.status, message } }
+}
+
+/// The first 200 characters or so, with control characters blanked so that a log line stays one line.
+priv fn excerpt(b: [u8]) -> str {
+    let s = ""
+    for c in std.text.from_utf8_lossy(b[..std.num.min(b.len(), 200)]).chars() {
+        let u: u32 = c
+        if u < 0x20 || (u >= 0x7f && u < 0xa0) { s.push(" ") } else { std.text.push_char(mut s, c) }
+    }
+    s
+}
+
+priv fn from_http(e: http.ClientError) -> Error {
+    match e {
+        .Response { kind, .. } => match kind {
+            .BodyTooLarge { .. } => .TooLarge
+            _ => .BadReply
+        }
+        .Request { kind, .. } => Error.Unreachable { reason: match kind {
+            .Connect { .. } => "could not connect"
+            .Dns { .. } => "name not found"
+            .Tls { .. } => "TLS failed"
+            .Timeout { .. } => "timed out"
+            .Cancelled => "cancelled"
+            .Insecure | .PrivateAddress { .. } => "the http client layer does not allow plain http or private addresses"
+            _ => "connection failed"
+        } }
+    }
+}
+
+priv fn json<T: std.Json>(r: http.ClientResponse) -> T fails { Error } {
+    std.json.Cursor.new(r.bytes()).decode<T>() catch { _ => fail Error.BadReply }
+}
+
+priv fn is_loopback(host: str) -> bool {
+    if host == "localhost" || host == "::1" || host == "[::1]" { return true }
+    // Parsed, not compared by prefix: `127.example.com` is somebody else's machine.
+    let ip: Option<std.sys.Ipv4Addr> = try std.sys.Ipv4Addr.parse(host)
+    ip.is_some() && host.starts_with("127.")
+}
+
+/// Printable ASCII without spaces.
+priv fn is_visible(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) <= 0x20 || s.byte(i) >= 0x7f { return false }
+    }
+    true
+}
+
+/// `prefix` then `name`, escaped, for a name that ends up in the path of a request.
+///
+/// Consul tidies paths after decoding them, in ways that differ between versions: asked for `a/../b`, 2.1 answers for
+/// `b`. A name from outside could then reach another key, or another part of the API. So names with empty, `.` or `..`
+/// parts are refused, as are control characters. A `/` at the end is fine.
+priv fn path_with(prefix: str, name: str, what: str) -> str fails { Error } {
+    if name.starts_with("/") || name.contains("//") { fail Error.BadInput { what: what.clone() } }
+    for i in 0..name.len() {
+        if name.byte(i) < 0x20 || name.byte(i) == 0x7f { fail Error.BadInput { what: what.clone() } }
+    }
+    for part in name.split("/") {
+        if part == "." || part == ".." { fail Error.BadInput { what: what.clone() } }
+    }
+    let path = prefix.clone()
+    let first = true
+    for part in name.split("/") {
+        if !first { path.push("/") }
+        first = false
+        std.enc.push_percent(mut path, part, .Component)
+    }
+    path
+}
+
+/// `path_with` for something that must have a name.
+priv fn path_to(prefix: str, name: str, what: str) -> str fails { Error } {
+    if name.is_empty() { fail Error.BadInput { what: what.clone() } }
+    path_with(prefix, name, what)?
+}

@@ -1,0 +1,139 @@
+/// Exercises the client against a real Consul, in a folder and service of its own that it removes at the end.
+/// Usage: `live http://127.0.0.1:8500 [TOKEN]`. Exits 1 at the first surprise.
+namespace live
+
+pub struct Surprise { at: str }
+
+fn expect(ok: bool, what: str) needs { std.sys.Stdio } fails { Surprise } {
+    if !ok { fail Surprise { at: what.clone() } }
+    std.sys.Stdio.eprintln("ok  $what")
+}
+
+fn refused<T>(r: Result<T, consul.Error>) -> bool { r is .Err(.BadInput { .. }) }
+
+fn kv(c: consul.Consul) needs { http.Client, std.sys.Stdio } fails { Surprise, consul.Error } {
+    c.delete_all("blood-live/")?
+    expect(c.get("blood-live/a")?.is_none(), "a missing key is none")?
+    expect(c.keys("blood-live/")?.is_empty() && c.list("blood-live/")?.is_empty(), "an empty folder is empty")?
+    let every = Vec.with_capacity<u8>(256)
+    for i in 0u64..256 { every.push(i.to_u8()) }
+    for key in ["blood-live/a", "blood-live/ñ €/?&#%+=", "blood-live/%41%2f", "blood-live/a b", "blood-live/..."] {
+        c.put(key, every)?
+        let .Some(e) = c.get(key)? else { fail Surprise { at: "reads back $key" } }
+        expect(e.key == key && e.value == every, "reads back $key")?
+    }
+    expect(c.keys("blood-live/")?.len() == 5 && c.list("blood-live/")?.len() == 5, "lists all five")?
+    c.put("blood-live/empty", [])?
+    let .Some(e) = c.get("blood-live/empty")? else { fail Surprise { at: "empty value" } }
+    expect(e.value.is_empty(), "an empty value")?
+    expect(!c.put_if("blood-live/empty", "x", 0)?, "create only, when it exists")?
+    expect(c.put_if("blood-live/new", "x", 0)?, "create only, when it does not")?
+    expect(!c.put_if("blood-live/empty", "x", e.version + 1000)?, "write at a wrong version")?
+    expect(c.put_if("blood-live/empty", "x", e.version)?, "write at the right version")?
+    expect(!c.delete_if("blood-live/empty", e.version)?, "delete at an old version")?
+    let .Some(now) = c.get("blood-live/empty")? else { fail Surprise { at: "still there" } }
+    expect(c.delete_if("blood-live/empty", now.version)? && c.get("blood-live/empty")?.is_none(), "delete at the right version")?
+    c.delete("blood-live/never-there")?
+    c.put("blood-live/big", Vec.filled<u8>(512 * 1024, 'x'))?
+    let .Some(big) = c.get("blood-live/big")? else { fail Surprise { at: "big value" } }
+    expect(big.value.len() == 512 * 1024, "512 KiB fit")?
+    expect((try c.put("blood-live/big", Vec.filled<u8>(512 * 1024 + 1, 'x'))) is .Err(.Status { status: 413, .. }), "one byte more does not")?
+    for bad in ["", "/a", "a//b", "a/../b", "..", "a/.", "a\nb"] {
+        expect(refused(try c.put(bad, "x")) && refused(try c.get(bad)) && refused(try c.delete(bad)), "refuses key ${std.json.encode(bad)}")?
+    }
+    expect(refused(try c.delete_all("")), "refuses to empty the store")?
+}
+
+fn watching(c: consul.Consul) needs { http.Client, std.sys.Stdio, std.sys.Clock } fails { Surprise, consul.Error } {
+    c.put("blood-live/w", "1")?
+    let one = c.watch("blood-live/w", 0, 5)?
+    expect(one.index > 0 && one.value.is_some(), "a first watch answers at once")?
+    let start = std.sys.Clock.now()
+    let two = c.watch("blood-live/w", one.index, 1)?
+    let waited = (std.sys.Clock.now() - start) / 1_000_000
+    expect(waited >= 900 && two.index >= one.index, "a quiet watch waits ($waited ms)")?
+    c.put("blood-live/w", "2")?
+    let three = c.watch("blood-live/w", two.index, 5)?
+    let .Some(e) = three.value else { fail Surprise { at: "watch value" } }
+    expect(three.index > two.index && (e.text() ?? "") == "2", "a watch sees the change")?
+    expect(c.watch("blood-live/none", 0, 5)?.value.is_none(), "a watch on a missing key")?
+}
+
+fn locks(c: consul.Consul) needs { http.Client, std.sys.Stdio } fails { Surprise, consul.Error } {
+    let a = c.create_session(name: "blood-live", lock_delay_seconds: 0)?
+    let b = c.create_session(lock_delay_seconds: 0, delete_keys: true)?
+    expect(c.acquire("blood-live/lock", "a", a)?, "takes a free lock")?
+    expect(!c.acquire("blood-live/lock", "b", b)?, "does not take a held one")?
+    expect(!c.release("blood-live/lock", "b", b)?, "does not release another's")?
+    let .Some(e) = c.get("blood-live/lock")? else { fail Surprise { at: "lock entry" } }
+    expect(e.session == .Some(a.clone()) && (e.text() ?? "") == "a", "shows who holds it")?
+    expect(c.release("blood-live/lock", "a", a)? && c.acquire("blood-live/lock", "b", b)?, "hands it over")?
+    expect(c.renew_session(b)?, "renews a live session")?
+    c.destroy_session(b)?
+    expect(c.get("blood-live/lock")?.is_none(), "delete_keys removes the key with the session")?
+    expect(!c.renew_session(b)?, "does not renew a dead one")?
+    c.destroy_session(b)?
+    c.destroy_session(a)?
+    expect(refused(try c.acquire("blood-live/lock", "x", "x&recurse")), "refuses a made-up session")?
+}
+
+fn services(c: consul.Consul) needs { http.Client, std.sys.Stdio } fails { Surprise, consul.Error } {
+    let meta: Map<str, str> = Map.new()
+    meta.insert("zone", "ñ\"<>&")
+    c.register(name: "blood-live", id: "blood-live-1", address: "10.0.0.7", port: 8080, tags: ["v1", "a,b"], meta: move meta, check: .Some(.Ttl(30)), forget_after_minutes: 1)?
+    c.register(name: "blood-live", id: "blood live/2", port: 8081)?
+    let up = c.healthy("blood-live")?
+    expect(up.len() == 1 && up[0].id == "blood live/2" && !up[0].address.is_empty(), "critical until the first report")?
+    let seen = c.watch_healthy("blood-live", 0, 5)?
+    c.report("blood-live-1", .Passing, "all good & well")?
+    let change = c.watch_healthy("blood-live", seen.index, 10)?
+    expect(change.value.len() == 2, "a watch sees it pass")?
+    for i in change.value {
+        if i.id == "blood-live-1" {
+            expect(i.address == "10.0.0.7" && i.port == 8080 && i.tags == ["v1", "a,b"] && i.meta.get_cloned("zone") == .Some("ñ\"<>&"), "keeps every detail")?
+        }
+    }
+    c.report("blood-live-1", .Critical, "")?
+    expect(c.healthy("blood-live")?.len() == 1, "drops it when critical")?
+    expect(c.services()?.contains("blood-live"), "is in the catalog")?
+    c.register(name: "blood-live", id: "web", port: 1, check: .Some(.Http { url: "http://127.0.0.1:1/", every_seconds: 60 }))?
+    c.register(name: "blood-live", id: "tcp", port: 1, check: .Some(.Tcp { address: "127.0.0.1:1", every_seconds: 60 }))?
+    for id in ["blood-live-1", "blood live/2", "web", "tcp", "web"] { c.deregister(id)? }
+    expect(c.healthy("blood-live")?.is_empty(), "is gone once removed")?
+    expect(refused(try c.deregister("x/../../../../kv/a")), "refuses an id that climbs out")?
+}
+
+fn run(args: Vec<str>) needs { http.Client, std.sys.Stdio, std.sys.Clock } fails { Surprise, consul.Error } {
+    if args.is_empty() { fail Surprise { at: "usage: live ADDRESS [TOKEN]" } }
+    let c = consul.Consul.new(args[0])?
+    if args.len() > 1 {
+        expect((try c.get("blood-live/a")) is .Err(.Denied { .. }), "is denied without the token")?
+        c = (move c).with_token(args[1])?
+    }
+    expect(c.leader()?.is_some(), "there is a leader")?
+    kv(c)?
+    watching(c)?
+    locks(c)?
+    services(c)?
+    c.delete_all("blood-live/")?
+    std.sys.Stdio.eprintln("all ok")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        try {
+            run(std.os.args())?
+            0
+        } catch {
+            Surprise { at } => {
+                std.sys.Stdio.eprintln("FAILED: $at")
+                1
+            }
+            consul.Error.BadInput { what } => { std.sys.Stdio.eprintln("FAILED: bad $what"); 1 }
+            consul.Error.Unreachable { reason } => { std.sys.Stdio.eprintln("FAILED: $reason"); 1 }
+            consul.Error.Denied { message } => { std.sys.Stdio.eprintln("FAILED: denied: $message"); 1 }
+            consul.Error.Status { status, message } => { std.sys.Stdio.eprintln("FAILED: $status $message"); 1 }
+            consul.Error.InsecureToken | consul.Error.BadReply | consul.Error.TooLarge => { std.sys.Stdio.eprintln("FAILED: refused or unreadable answer"); 1 }
+        }
+    }
+}

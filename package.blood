@@ -1,0 +1,9 @@
+/// A client for HashiCorp Consul: key-value store, service discovery, health and locks. It makes every request through
+/// the `http.Client` you provide and opens nothing itself; the capabilities only cover what `http` may use.
+Package {
+    name: "consul"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    test_deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+}
